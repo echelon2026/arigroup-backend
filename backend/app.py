@@ -540,6 +540,283 @@ async def ar_viewer(request: Request):
     return HTMLResponse(content=AR_VIEWER_HTML)
 
 
+AR_CV_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<title>ARIGroup AR</title>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}
+#cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0}
+#cvs{position:fixed;inset:0;z-index:1;pointer-events:none}
+#reticle{
+  position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:68px;height:68px;border-radius:50%;
+  border:3px solid rgba(255,255,255,0.6);
+  z-index:2;pointer-events:none;display:none;
+  transition:border-color .2s,box-shadow .2s;
+}
+#reticle.on{border-color:#fff;box-shadow:0 0 18px rgba(255,255,255,.8)}
+#ui{
+  position:fixed;top:0;left:0;right:0;z-index:10;
+  padding:14px 16px 12px;background:rgba(0,0,0,.75);
+  backdrop-filter:blur(8px);display:flex;flex-direction:column;gap:8px;
+}
+#row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#status{font-size:13px;color:#ccc;min-height:18px}
+#cv-bar{height:3px;background:#333;border-radius:2px;overflow:hidden;display:none}
+#cv-fill{height:100%;width:0%;background:#e37400;transition:width .3s}
+.btn{padding:10px 18px;border:none;border-radius:10px;font:700 13px system-ui;cursor:pointer}
+.pri{background:#e37400;color:#fff}
+.sec{background:rgba(255,255,255,.15);color:#fff;display:none}
+#tip{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);
+  background:rgba(0,0,0,.7);color:#fff;padding:10px 20px;
+  border-radius:20px;font-size:13px;white-space:nowrap;z-index:10;pointer-events:none;display:none}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<canvas id="cvs"></canvas>
+<div id="reticle"></div>
+<div id="ui">
+  <div id="row">
+    <button class="btn pri" id="startBtn">Start Camera</button>
+    <label class="btn sec" id="loadLbl">Load GLB<input type="file" accept=".glb" id="filePick" hidden/></label>
+    <button class="btn sec" id="resetBtn">Reset</button>
+  </div>
+  <div id="cv-bar"><div id="cv-fill"></div></div>
+  <div id="status">Tap Start Camera to begin</div>
+</div>
+<div id="tip"></div>
+
+<script>
+var cam=document.getElementById('cam'),cvs=document.getElementById('cvs');
+var reticleEl=document.getElementById('reticle'),status=document.getElementById('status');
+var startBtn=document.getElementById('startBtn'),loadLbl=document.getElementById('loadLbl');
+var resetBtn=document.getElementById('resetBtn'),tip=document.getElementById('tip');
+var cvBar=document.getElementById('cv-bar'),cvFill=document.getElementById('cv-fill');
+
+var renderer=new THREE.WebGLRenderer({canvas:cvs,alpha:true,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setClearColor(0,0);
+var scene=new THREE.Scene();
+var camera=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.01,100);
+camera.position.set(0,1.5,0);
+scene.add(new THREE.HemisphereLight(0xffffff,0x444444,2.5));
+var sun=new THREE.DirectionalLight(0xffffff,2);sun.position.set(2,6,3);scene.add(sun);
+var reticle3d=new THREE.Mesh(
+  new THREE.RingGeometry(0.08,0.1,32).rotateX(-Math.PI/2),
+  new THREE.MeshBasicMaterial({color:0xffffff,side:THREE.DoubleSide})
+);
+reticle3d.visible=false;scene.add(reticle3d);
+
+var modelTemplate=null,placedModel=null,placed=false,camStarted=false;
+var surfaceConfidence=0,cvReady=false;
+
+// Device orientation -> camera
+var euler=new THREE.Euler(0,0,0,'YXZ');
+var dQ=new THREE.Quaternion(),sQ=new THREE.Quaternion(-Math.sqrt(.5),0,0,Math.sqrt(.5));
+window.addEventListener('deviceorientation',function(e){
+  if(e.alpha==null)return;
+  euler.set(THREE.MathUtils.degToRad(e.beta),THREE.MathUtils.degToRad(e.alpha),-THREE.MathUtils.degToRad(e.gamma));
+  dQ.setFromEuler(euler);camera.quaternion.copy(dQ).multiply(sQ);
+},true);
+
+var raycaster=new THREE.Raycaster(),floorPlane=new THREE.Plane(new THREE.Vector3(0,1,0),0);
+var rPos=new THREE.Vector3(),sc=new THREE.Vector2(0,0);
+function updateReticle(){
+  raycaster.setFromCamera(sc,camera);
+  if(raycaster.ray.intersectPlane(floorPlane,rPos)){
+    reticle3d.position.copy(rPos);
+    reticle3d.visible=!placed;
+    var on=!cvReady||surfaceConfidence>0.4;
+    reticleEl.classList.toggle('on',on);
+  }
+}
+
+// OpenCV surface detection
+var cv_=null,tracker=null,procCanvas=document.createElement('canvas');
+var procCtx=procCanvas.getContext('2d',{willReadFrequently:true});
+var prevGray=null,prevPts=null,tracking=false,procBusy=false;
+
+function initTracker(w,h){
+  if(prevGray)prevGray.delete();if(prevPts)prevPts.delete();
+  prevGray=new cv_.Mat(h,w,cv_.CV_8UC1);
+  prevPts=new cv_.Mat();tracking=false;
+}
+
+function processFrame(){
+  if(!cam.videoWidth||procBusy){requestAnimationFrame(processFrame);return;}
+  procBusy=true;
+  var W=320,H=Math.round(320*cam.videoHeight/cam.videoWidth);
+  if(procCanvas.width!==W||procCanvas.height!==H){procCanvas.width=W;procCanvas.height=H;initTracker(W,H);}
+  procCtx.drawImage(cam,0,0,W,H);
+  var frame=cv_.imread(procCanvas);
+  try{
+    var gray=new cv_.Mat();
+    cv_.cvtColor(frame,gray,cv_.COLOR_RGBA2GRAY);
+    if(!tracking||prevPts.rows<20){
+      var corners=new cv_.Mat();
+      cv_.goodFeaturesToTrack(gray,corners,200,0.01,8);
+      gray.copyTo(prevGray);corners.copyTo(prevPts);
+      tracking=corners.rows>=20;surfaceConfidence=0;corners.delete();gray.delete();
+    } else {
+      var nextPts=new cv_.Mat(),st=new cv_.Mat(),err=new cv_.Mat();
+      cv_.calcOpticalFlowPyrLK(prevGray,gray,prevPts,nextPts,st,err,new cv_.Size(21,21),3);
+      var od=prevPts.data32F,nd=nextPts.data32F,sd=st.data;
+      var vOld=[],vNew=[];
+      for(var i=0;i<st.rows;i++){
+        if(!sd[i])continue;
+        var x=nd[i*2],y=nd[i*2+1];
+        if(x<0||y<0||x>=W||y>=H)continue;
+        vOld.push([od[i*2],od[i*2+1]]);vNew.push([x,y]);
+      }
+      var cnt=vNew.length;surfaceConfidence=Math.min(1,cnt/80);
+      if(cnt>=12&&vOld.length>=12){
+        var src=cv_.matFromArray(vOld.length,1,cv_.CV_32FC2,vOld.flat());
+        var dst=cv_.matFromArray(vNew.length,1,cv_.CV_32FC2,vNew.flat());
+        var mask=new cv_.Mat();
+        var H_=cv_.findHomography(src,dst,cv_.RANSAC,3,mask);
+        var inliers=0;
+        for(var j=0;j<mask.rows;j++)if(mask.data[j])inliers++;
+        surfaceConfidence=inliers/vOld.length;
+        H_.delete();mask.delete();src.delete();dst.delete();
+      }
+      var rep=new cv_.Mat();
+      if(cnt<30){cv_.goodFeaturesToTrack(gray,rep,200,0.01,8);}
+      else{rep.create(cnt,1,cv_.CV_32FC2);for(var k=0;k<cnt;k++){rep.data32F[k*2]=vNew[k][0];rep.data32F[k*2+1]=vNew[k][1];}}
+      gray.copyTo(prevGray);prevPts.delete();prevPts=rep;
+      tracking=cnt>=10;nextPts.delete();st.delete();err.delete();gray.delete();
+      if(tracking){
+        var conf=Math.round(surfaceConfidence*100);
+        if(surfaceConfidence>0.5)status.textContent='Surface detected ('+conf+'%) — tap to place';
+        else status.textContent='Scanning… ('+conf+'%)';
+      } else {status.textContent='Searching for surface…';}
+    }
+  }finally{frame.delete();procBusy=false;}
+  setTimeout(function(){requestAnimationFrame(processFrame);},80);
+}
+
+function loadCV(){
+  status.textContent='Loading computer vision…';cvBar.style.display='block';
+  var t=0,prog=setInterval(function(){t+=3;cvFill.style.width=Math.min(t,90)+'%';},300);
+  var s=document.createElement('script');
+  s.src='https://docs.opencv.org/4.9.0/opencv.js';
+  s.async=true;
+  s.onload=function(){
+    clearInterval(prog);cvFill.style.width='100%';
+    setTimeout(function(){cvBar.style.display='none';},400);
+    var wait=setInterval(function(){
+      if(typeof cv!=='undefined'&&cv.Mat){
+        clearInterval(wait);cv_=cv;cvReady=true;
+        status.textContent='Computer vision ready — point at floor';
+        requestAnimationFrame(processFrame);
+      }
+    },100);
+  };
+  s.onerror=function(){clearInterval(prog);cvBar.style.display='none';cvReady=true;status.textContent='CV unavailable — using gyro placement';};
+  document.head.appendChild(s);
+}
+
+// Model loading
+var glLoader=new THREE.GLTFLoader();
+var DEFAULT='https://arigroup-web.vercel.app/models/astronaut.glb';
+function loadModel(url,buf){
+  status.textContent='Loading model…';
+  var done=function(gltf){
+    var obj=gltf.scene;
+    var box=new THREE.Box3().setFromObject(obj);
+    var sz=box.getSize(new THREE.Vector3()),mx=Math.max(sz.x,sz.y,sz.z);
+    if(mx>0){var k=0.4/mx;obj.scale.setScalar(k);var c=box.getCenter(new THREE.Vector3());obj.position.x-=c.x*k;obj.position.z-=c.z*k;obj.position.y-=box.min.y*k;}
+    modelTemplate=obj;status.textContent='Point at floor — tap to place';
+  };
+  if(buf)glLoader.parse(buf,'',done,function(){status.textContent='Model load failed';});
+  else glLoader.load(url,done,null,function(){status.textContent='Model load failed';});
+}
+document.getElementById('filePick').addEventListener('change',function(e){
+  var f=e.target.files[0];if(!f)return;
+  var r=new FileReader();r.onload=function(ev){loadModel(null,ev.target.result);};r.readAsArrayBuffer(f);
+});
+
+startBtn.addEventListener('click',function(){
+  if(camStarted)return;camStarted=true;startBtn.disabled=true;startBtn.textContent='Starting…';
+  navigator.mediaDevices.getUserMedia({
+    video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false
+  }).then(function(s){cam.srcObject=s;return cam.play();}).then(function(){
+    reticleEl.style.display='block';loadLbl.style.display='inline-block';resetBtn.style.display='inline-block';startBtn.style.display='none';
+    if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function')
+      DeviceOrientationEvent.requestPermission().catch(function(){});
+    var model=new URLSearchParams(location.search).get('model')||DEFAULT;
+    loadModel(model,null);
+    loadCV();
+    showTip('Point at floor and tap to place');
+  }).catch(function(e){status.textContent='Camera error: '+e.message;startBtn.disabled=false;startBtn.textContent='Start Camera';camStarted=false;});
+});
+
+// Touch
+cvs.style.pointerEvents='auto';
+var ts={x:0,y:0,t:0},pinchD=0,rotA=0;
+cvs.addEventListener('touchstart',function(e){
+  e.preventDefault();
+  if(e.touches.length===1){ts={x:e.touches[0].clientX,y:e.touches[0].clientY,t:Date.now()};}
+  else if(e.touches.length===2&&placedModel){
+    var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;
+    pinchD=Math.sqrt(dx*dx+dy*dy);rotA=Math.atan2(dy,dx);
+  }
+},{passive:false});
+cvs.addEventListener('touchmove',function(e){
+  e.preventDefault();
+  if(!placedModel)return;
+  if(e.touches.length===1){
+    var nx=(e.touches[0].clientX/innerWidth)*2-1,ny=-(e.touches[0].clientY/innerHeight)*2+1;
+    raycaster.setFromCamera(new THREE.Vector2(nx,ny),camera);
+    var p=new THREE.Vector3();if(raycaster.ray.intersectPlane(floorPlane,p)){placedModel.position.x=p.x;placedModel.position.z=p.z;}
+  }else if(e.touches.length===2){
+    var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;
+    var d=Math.sqrt(dx*dx+dy*dy),a=Math.atan2(dy,dx);
+    var bs=placedModel.userData.bs||1;
+    placedModel.scale.setScalar(bs*(d/pinchD));
+    placedModel.rotation.y+=a-rotA;rotA=a;
+  }
+},{passive:false});
+cvs.addEventListener('touchend',function(e){
+  e.preventDefault();
+  if(!placed&&modelTemplate&&e.changedTouches.length===1){
+    var dt=Date.now()-ts.t,dx=Math.abs(e.changedTouches[0].clientX-ts.x),dy=Math.abs(e.changedTouches[0].clientY-ts.y);
+    if(dt<300&&dx<12&&dy<12){
+      placed=true;placedModel=modelTemplate.clone();
+      placedModel.position.copy(reticle3d.position);placedModel.userData.bs=placedModel.scale.x;
+      scene.add(placedModel);reticle3d.visible=false;reticleEl.style.display='none';
+      status.textContent='Drag · Pinch to scale · Twist to rotate';showTip('Drag to move · Pinch to scale · Twist to rotate');
+    }
+  }else if(placedModel&&e.touches.length===0){placedModel.userData.bs=placedModel.scale.x;pinchD=0;}
+},{passive:false});
+
+resetBtn.addEventListener('click',function(){
+  if(placedModel){scene.remove(placedModel);placedModel=null;}
+  placed=false;reticle3d.visible=true;reticleEl.style.display='block';
+  status.textContent='Point at floor — tap to place';surfaceConfidence=0;
+});
+
+function showTip(m){tip.textContent=m;tip.style.display='block';clearTimeout(tip._t);tip._t=setTimeout(function(){tip.style.display='none';},3500);}
+
+function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);}
+resize();window.addEventListener('resize',resize);
+(function loop(){requestAnimationFrame(loop);if(camStarted)updateReticle();renderer.render(scene,camera);})();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/ar-cv", response_class=HTMLResponse)
+async def ar_cv(request: Request):
+    return HTMLResponse(content=AR_CV_HTML)
+
+
 AR_ANDROID_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
