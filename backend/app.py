@@ -560,7 +560,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:sys
   z-index:2;pointer-events:none;display:none;
   transition:border-color .2s,box-shadow .2s;
 }
-#reticle.on{border-color:#fff;box-shadow:0 0 18px rgba(255,255,255,.8)}
+#reticle.on{border-color:#e37400;box-shadow:0 0 18px rgba(227,116,0,.8)}
 #ui{
   position:fixed;top:0;left:0;right:0;z-index:10;
   padding:14px 16px 12px;background:rgba(0,0,0,.75);
@@ -576,6 +576,9 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:sys
 #tip{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);
   background:rgba(0,0,0,.7);color:#fff;padding:10px 20px;
   border-radius:20px;font-size:13px;white-space:nowrap;z-index:10;pointer-events:none;display:none}
+#dbg{position:fixed;bottom:80px;left:12px;z-index:10;
+  font:11px monospace;color:rgba(255,255,255,.55);pointer-events:none;display:none;
+  background:rgba(0,0,0,.4);padding:6px 8px;border-radius:6px;line-height:1.6}
 </style>
 </head>
 <body>
@@ -587,226 +590,535 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:sys
     <button class="btn pri" id="startBtn">Start Camera</button>
     <label class="btn sec" id="loadLbl">Load GLB<input type="file" accept=".glb" id="filePick" hidden/></label>
     <button class="btn sec" id="resetBtn">Reset</button>
+    <button class="btn sec" id="dbgBtn" style="font-size:11px;padding:8px 12px">Debug</button>
   </div>
   <div id="cv-bar"><div id="cv-fill"></div></div>
   <div id="status">Tap Start Camera to begin</div>
 </div>
 <div id="tip"></div>
+<div id="dbg"></div>
 
 <script>
-var cam=document.getElementById('cam'),cvs=document.getElementById('cvs');
-var reticleEl=document.getElementById('reticle'),status=document.getElementById('status');
-var startBtn=document.getElementById('startBtn'),loadLbl=document.getElementById('loadLbl');
-var resetBtn=document.getElementById('resetBtn'),tip=document.getElementById('tip');
-var cvBar=document.getElementById('cv-bar'),cvFill=document.getElementById('cv-fill');
+/* =====================================================================
+ * WORLD-ANCHORED AR VIEWER
+ * Camera rotation  : DeviceOrientationEvent (gyroscope) — reliable
+ * Camera translation: rotation-compensated optical flow + floor depth
+ * Model placement  : world coordinates — stays fixed as camera moves
+ * ===================================================================== */
 
-var renderer=new THREE.WebGLRenderer({canvas:cvs,alpha:true,antialias:true});
-renderer.setPixelRatio(Math.min(devicePixelRatio,2));
-renderer.setClearColor(0,0);
-var scene=new THREE.Scene();
-var camera=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.01,100);
-camera.position.set(0,1.5,0);
-scene.add(new THREE.HemisphereLight(0xffffff,0x444444,2.5));
-var sun=new THREE.DirectionalLight(0xffffff,2);sun.position.set(2,6,3);scene.add(sun);
-var reticle3d=new THREE.Mesh(
-  new THREE.RingGeometry(0.08,0.1,32).rotateX(-Math.PI/2),
-  new THREE.MeshBasicMaterial({color:0xffffff,side:THREE.DoubleSide})
+var cam     = document.getElementById('cam');
+var cvs     = document.getElementById('cvs');
+var reticleEl = document.getElementById('reticle');
+var status  = document.getElementById('status');
+var startBtn = document.getElementById('startBtn');
+var loadLbl  = document.getElementById('loadLbl');
+var resetBtn = document.getElementById('resetBtn');
+var dbgBtn   = document.getElementById('dbgBtn');
+var tip      = document.getElementById('tip');
+var dbg      = document.getElementById('dbg');
+var cvBar    = document.getElementById('cv-bar');
+var cvFill   = document.getElementById('cv-fill');
+
+// ── THREE.JS ──────────────────────────────────────────────────────────
+var renderer = new THREE.WebGLRenderer({canvas:cvs, alpha:true, antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0, 0);
+
+var scene  = new THREE.Scene();
+var camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.01, 100);
+// We own the matrix — Three.js must NOT auto-compute it from position/quaternion
+camera.matrixAutoUpdate = false;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
+var sun = new THREE.DirectionalLight(0xffffff, 2);
+sun.position.set(2, 6, 3);
+scene.add(sun);
+
+var reticle3d = new THREE.Mesh(
+  new THREE.RingGeometry(0.08, 0.1, 32).rotateX(-Math.PI/2),
+  new THREE.MeshBasicMaterial({color: 0xe37400, side: THREE.DoubleSide})
 );
-reticle3d.visible=false;scene.add(reticle3d);
+reticle3d.visible = false;
+scene.add(reticle3d);
 
-var modelTemplate=null,placedModel=null,placed=false,camStarted=false;
-var surfaceConfidence=0,cvReady=false;
+// ── CAMERA WORLD POSE ─────────────────────────────────────────────────
+// camPos : camera position in world space (metres)
+// camQuat: camera orientation in world space (from gyro)
+var CAMERA_HEIGHT = 1.5;   // metres above floor — typical eye height
+var camPos  = new THREE.Vector3(0, CAMERA_HEIGHT, 0);
+var camQuat = new THREE.Quaternion();
 
-// Device orientation -> camera
-var euler=new THREE.Euler(0,0,0,'YXZ');
-var dQ=new THREE.Quaternion(),sQ=new THREE.Quaternion(-Math.sqrt(.5),0,0,Math.sqrt(.5));
-window.addEventListener('deviceorientation',function(e){
-  if(e.alpha==null)return;
-  euler.set(THREE.MathUtils.degToRad(e.beta),THREE.MathUtils.degToRad(e.alpha),-THREE.MathUtils.degToRad(e.gamma));
-  dQ.setFromEuler(euler);camera.quaternion.copy(dQ).multiply(sQ);
-},true);
+function updateCameraMatrix() {
+  // Build worldFromCamera = R * T
+  camera.matrix.makeRotationFromQuaternion(camQuat);
+  camera.matrix.setPosition(camPos);
+  camera.matrixWorldNeedsUpdate = true;
+  camera.updateMatrixWorld(true);
+}
+// Initialise to identity orientation, eye height
+updateCameraMatrix();
 
-var raycaster=new THREE.Raycaster(),floorPlane=new THREE.Plane(new THREE.Vector3(0,1,0),0);
-var rPos=new THREE.Vector3(),sc=new THREE.Vector2(0,0);
-function updateReticle(){
-  raycaster.setFromCamera(sc,camera);
-  if(raycaster.ray.intersectPlane(floorPlane,rPos)){
+// ── GYROSCOPE → CAMERA ROTATION ──────────────────────────────────────
+var euler  = new THREE.Euler(0, 0, 0, 'YXZ');
+var dQ     = new THREE.Quaternion();
+var sQ     = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+// Keep previous euler angles for per-frame delta (rotation compensation)
+var prevAlpha = 0, prevBeta = 90, prevGamma = 0;
+var currAlpha = 0, currBeta  = 90, currGamma = 0;
+var gyroReady = false;
+
+window.addEventListener('deviceorientation', function(e) {
+  if (e.alpha == null) return;
+  currAlpha = e.alpha; currBeta = e.beta; currGamma = e.gamma;
+  euler.set(
+    THREE.MathUtils.degToRad(e.beta),
+    THREE.MathUtils.degToRad(e.alpha),
+    -THREE.MathUtils.degToRad(e.gamma)
+  );
+  dQ.setFromEuler(euler);
+  camQuat.copy(dQ).multiply(sQ);
+  gyroReady = true;
+  updateCameraMatrix();
+}, true);
+
+// ── FLOOR PLANE RAYCASTER ────────────────────────────────────────────
+var raycaster   = new THREE.Raycaster();
+var floorPlane  = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0); // y = 0
+var rPos        = new THREE.Vector3();
+var sc          = new THREE.Vector2(0, 0);
+var surfaceConf = 0;
+var cvReady     = false;
+
+function getFloorDepth() {
+  raycaster.setFromCamera(sc, camera);
+  var hit = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(floorPlane, hit)) {
+    return hit.distanceTo(camPos);
+  }
+  return null;
+}
+
+function updateReticle() {
+  raycaster.setFromCamera(sc, camera);
+  if (raycaster.ray.intersectPlane(floorPlane, rPos)) {
     reticle3d.position.copy(rPos);
-    reticle3d.visible=!placed;
-    var on=!cvReady||surfaceConfidence>0.4;
-    reticleEl.classList.toggle('on',on);
+    reticle3d.visible = !placed;
+    reticleEl.classList.toggle('on', !cvReady || surfaceConf > 0.4);
   }
 }
 
-// OpenCV surface detection
-var cv_=null,tracker=null,procCanvas=document.createElement('canvas');
-var procCtx=procCanvas.getContext('2d',{willReadFrequently:true});
-var prevGray=null,prevPts=null,tracking=false,procBusy=false;
+// ── OPTICAL FLOW TRANSLATION ──────────────────────────────────────────
+// When the camera physically moves, floor features shift in the image.
+// We subtract the ROTATIONAL component (from gyro delta) to isolate
+// the TRANSLATIONAL component, then convert pixels → metres using
+// the floor depth from the raycaster.
+var cv_       = null;
+var procCanvas = document.createElement('canvas');
+var procCtx   = procCanvas.getContext('2d', {willReadFrequently: true});
+var prevGray  = null;
+var prevPts   = null;
+var procBusy  = false;
+var focal     = 0;    // estimated focal length in pixels
+var dbgFeats  = 0;
+var dbgFlow   = {x: 0, y: 0};
+var dbgDepth  = 0;
+var showDbg   = false;
 
-function initTracker(w,h){
-  if(prevGray)prevGray.delete();if(prevPts)prevPts.delete();
-  prevGray=new cv_.Mat(h,w,cv_.CV_8UC1);
-  prevPts=new cv_.Mat();tracking=false;
+dbgBtn.addEventListener('click', function() {
+  showDbg = !showDbg;
+  dbg.style.display = showDbg ? 'block' : 'none';
+});
+
+function medianOfFlows(arr, axis) {
+  var vals = arr.map(function(f) { return f[axis]; });
+  vals.sort(function(a, b) { return a - b; });
+  return vals[Math.floor(vals.length / 2)];
 }
 
-function processFrame(){
-  if(!cam.videoWidth||procBusy){requestAnimationFrame(processFrame);return;}
-  procBusy=true;
-  var W=320,H=Math.round(320*cam.videoHeight/cam.videoWidth);
-  if(procCanvas.width!==W||procCanvas.height!==H){procCanvas.width=W;procCanvas.height=H;initTracker(W,H);}
-  procCtx.drawImage(cam,0,0,W,H);
-  var frame=cv_.imread(procCanvas);
-  try{
-    var gray=new cv_.Mat();
-    cv_.cvtColor(frame,gray,cv_.COLOR_RGBA2GRAY);
-    if(!tracking||prevPts.rows<20){
-      var corners=new cv_.Mat();
-      cv_.goodFeaturesToTrack(gray,corners,200,0.01,8);
-      gray.copyTo(prevGray);corners.copyTo(prevPts);
-      tracking=corners.rows>=20;surfaceConfidence=0;corners.delete();gray.delete();
-    } else {
-      var nextPts=new cv_.Mat(),st=new cv_.Mat(),err=new cv_.Mat();
-      cv_.calcOpticalFlowPyrLK(prevGray,gray,prevPts,nextPts,st,err,new cv_.Size(21,21),3);
-      var od=prevPts.data32F,nd=nextPts.data32F,sd=st.data;
-      var vOld=[],vNew=[];
-      for(var i=0;i<st.rows;i++){
-        if(!sd[i])continue;
-        var x=nd[i*2],y=nd[i*2+1];
-        if(x<0||y<0||x>=W||y>=H)continue;
-        vOld.push([od[i*2],od[i*2+1]]);vNew.push([x,y]);
-      }
-      var cnt=vNew.length;surfaceConfidence=Math.min(1,cnt/80);
-      if(cnt>=12&&vOld.length>=12){
-        var src=cv_.matFromArray(vOld.length,1,cv_.CV_32FC2,vOld.flat());
-        var dst=cv_.matFromArray(vNew.length,1,cv_.CV_32FC2,vNew.flat());
-        var mask=new cv_.Mat();
-        var H_=cv_.findHomography(src,dst,cv_.RANSAC,3,mask);
-        var inliers=0;
-        for(var j=0;j<mask.rows;j++)if(mask.data[j])inliers++;
-        surfaceConfidence=inliers/vOld.length;
-        H_.delete();mask.delete();src.delete();dst.delete();
-      }
-      var rep=new cv_.Mat();
-      if(cnt<30){cv_.goodFeaturesToTrack(gray,rep,200,0.01,8);}
-      else{rep.create(cnt,1,cv_.CV_32FC2);for(var k=0;k<cnt;k++){rep.data32F[k*2]=vNew[k][0];rep.data32F[k*2+1]=vNew[k][1];}}
-      gray.copyTo(prevGray);prevPts.delete();prevPts=rep;
-      tracking=cnt>=10;nextPts.delete();st.delete();err.delete();gray.delete();
-      if(tracking){
-        var conf=Math.round(surfaceConfidence*100);
-        if(surfaceConfidence>0.5)status.textContent='Surface detected ('+conf+'%) — tap to place';
-        else status.textContent='Scanning… ('+conf+'%)';
-      } else {status.textContent='Searching for surface…';}
+function runVO() {
+  if (!cam.videoWidth || procBusy || !cvReady) {
+    setTimeout(function() { requestAnimationFrame(runVO); }, 60);
+    return;
+  }
+  procBusy = true;
+
+  var W = 320;
+  var H = Math.round(W * cam.videoHeight / cam.videoWidth);
+
+  if (procCanvas.width !== W || procCanvas.height !== H) {
+    procCanvas.width  = W;
+    procCanvas.height = H;
+    // Focal length from assumed 65° horizontal FOV
+    focal = W / (2 * Math.tan(65 * Math.PI / 360));
+    if (prevGray) { prevGray.delete(); prevGray = null; }
+    if (prevPts)  { prevPts.delete();  prevPts  = null; }
+  }
+
+  procCtx.drawImage(cam, 0, 0, W, H);
+  var frame = cv_.imread(procCanvas);
+
+  try {
+    var gray = new cv_.Mat();
+    cv_.cvtColor(frame, gray, cv_.COLOR_RGBA2GRAY);
+
+    // ── INITIALISE: detect first feature set ─────────────────────────
+    if (!prevGray || !prevPts || prevPts.rows < 15) {
+      var corners = new cv_.Mat();
+      cv_.goodFeaturesToTrack(gray, corners, 300, 0.01, 7);
+      if (prevGray) prevGray.delete();
+      if (prevPts)  prevPts.delete();
+      prevGray = gray.clone();
+      prevPts  = corners.clone();
+      surfaceConf = corners.rows / 300;
+      corners.delete();
+      gray.delete();
+      prevAlpha = currAlpha; prevBeta = currBeta; prevGamma = currGamma;
+      procBusy = false;
+      setTimeout(function() { requestAnimationFrame(runVO); }, 60);
+      return;
     }
-  }finally{frame.delete();procBusy=false;}
-  setTimeout(function(){requestAnimationFrame(processFrame);},80);
+
+    // ── TRACK FEATURES ───────────────────────────────────────────────
+    var next = new cv_.Mat();
+    var stMat = new cv_.Mat();
+    var errMat = new cv_.Mat();
+
+    cv_.calcOpticalFlowPyrLK(
+      prevGray, gray, prevPts, next, stMat, errMat,
+      new cv_.Size(21, 21), 3,
+      new cv_.TermCriteria(
+        cv_.TERM_CRITERIA_EPS | cv_.TERM_CRITERIA_COUNT, 30, 0.01
+      )
+    );
+
+    var sd = stMat.data;
+    var od = prevPts.data32F;
+    var nd = next.data32F;
+    var flows = [];
+    var validNew = [];
+
+    for (var i = 0; i < stMat.rows; i++) {
+      if (!sd[i]) continue;
+      var nx = nd[i*2], ny = nd[i*2+1];
+      if (nx < 2 || ny < 2 || nx >= W-2 || ny >= H-2) continue;
+      var fx = nx - od[i*2];
+      var fy = ny - od[i*2+1];
+      // Reject extreme flows (blur / scene cut)
+      if (Math.hypot(fx, fy) > 25) continue;
+      flows.push([fx, fy]);
+      validNew.push([nx, ny]);
+    }
+
+    surfaceConf = Math.min(1, validNew.length / 100);
+
+    // ── ROTATION-COMPENSATED TRANSLATION ─────────────────────────────
+    if (flows.length >= 10 && focal > 0) {
+      // Gyro delta since last processed frame
+      var dA = currAlpha - prevAlpha;
+      if (dA >  180) dA -= 360;
+      if (dA < -180) dA += 360;
+      var dB = currBeta  - prevBeta;
+      var dG = currGamma - prevGamma;
+
+      // Rotational flow at the image center (roll effect is 0 at center)
+      // Positive dA (yaw right) → features drift left → negative image-X flow
+      var rotFlowX = -focal * THREE.MathUtils.degToRad(dA);
+      // Positive dB (tilt down) → features drift up → negative image-Y flow
+      var rotFlowY = -focal * THREE.MathUtils.degToRad(dB);
+
+      // Median raw flow minus rotational component = translational flow
+      var rawX = medianOfFlows(flows, 0);
+      var rawY = medianOfFlows(flows, 1);
+      var transX = rawX - rotFlowX;
+      var transY = rawY - rotFlowY;
+
+      dbgFlow.x = transX; dbgFlow.y = transY;
+
+      var depth = getFloorDepth();
+      dbgDepth = depth ? depth : 0;
+
+      if (depth && depth > 0.2 && depth < 12 && focal > 0) {
+        var scale = depth / focal;
+        // Translational flow → world camera displacement
+        // Negative: features move right → camera moved right → positive X
+        var cam_dx = -transX * scale * 0.28;
+        var cam_dz = -transY * scale * 0.18;
+
+        // Express in world space using camera's horizontal directions
+        var camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camQuat);
+        camRight.y = 0;
+        if (camRight.length() > 0.001) camRight.normalize();
+
+        var camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camQuat);
+        camFwd.y = 0;
+        if (camFwd.length() > 0.001) camFwd.normalize();
+
+        camPos.addScaledVector(camRight, cam_dx);
+        camPos.addScaledVector(camFwd,   cam_dz);
+        camPos.y = CAMERA_HEIGHT;  // lock vertical
+        updateCameraMatrix();
+      }
+    }
+
+    // Record gyro state for next frame delta
+    prevAlpha = currAlpha; prevBeta = currBeta; prevGamma = currGamma;
+
+    // ── REPLENISH FEATURES ───────────────────────────────────────────
+    if (validNew.length < 60) {
+      var rep = new cv_.Mat();
+      cv_.goodFeaturesToTrack(gray, rep, 300, 0.01, 7);
+      for (var j = 0; j < rep.rows; j++) {
+        if (validNew.length >= 300) break;
+        var rx = rep.data32F[j*2], ry = rep.data32F[j*2+1];
+        var close = false;
+        for (var k = 0; k < validNew.length; k++) {
+          if (Math.hypot(validNew[k][0]-rx, validNew[k][1]-ry) < 10) { close=true; break; }
+        }
+        if (!close) validNew.push([rx, ry]);
+      }
+      rep.delete();
+    }
+
+    dbgFeats = validNew.length;
+
+    // Build next-frame point mat
+    var newMat = new cv_.Mat(validNew.length, 1, cv_.CV_32FC2);
+    for (var m = 0; m < validNew.length; m++) {
+      newMat.data32F[m*2]   = validNew[m][0];
+      newMat.data32F[m*2+1] = validNew[m][1];
+    }
+
+    prevGray.delete(); prevPts.delete();
+    prevGray = gray.clone();
+    prevPts  = newMat;
+
+    next.delete(); stMat.delete(); errMat.delete(); gray.delete();
+
+    // Status text
+    if (placed) {
+      status.textContent = 'Tracking — drag · pinch · twist';
+    } else if (surfaceConf > 0.4) {
+      status.textContent = 'Surface detected — tap to place';
+    } else {
+      status.textContent = 'Scanning… (' + Math.round(surfaceConf*100) + '%)';
+    }
+
+    // Debug overlay
+    if (showDbg) {
+      dbg.textContent =
+        'feats: ' + dbgFeats +
+        '  flow: ' + dbgFlow.x.toFixed(1) + ',' + dbgFlow.y.toFixed(1) +
+        '  depth: ' + dbgDepth.toFixed(2) + 'm' +
+        '  pos: ' + camPos.x.toFixed(2) + ',' + camPos.z.toFixed(2);
+    }
+
+  } catch(e) {
+    if (prevGray) { prevGray.delete(); prevGray = null; }
+    if (prevPts)  { prevPts.delete();  prevPts  = null; }
+  } finally {
+    frame.delete();
+    procBusy = false;
+  }
+
+  setTimeout(function() { requestAnimationFrame(runVO); }, 60);
 }
 
-function loadCV(){
-  status.textContent='Loading computer vision…';cvBar.style.display='block';
-  var t=0,prog=setInterval(function(){t+=3;cvFill.style.width=Math.min(t,90)+'%';},300);
-  var s=document.createElement('script');
-  s.src='https://docs.opencv.org/4.9.0/opencv.js';
-  s.async=true;
-  s.onload=function(){
-    clearInterval(prog);cvFill.style.width='100%';
-    setTimeout(function(){cvBar.style.display='none';},400);
-    var wait=setInterval(function(){
-      if(typeof cv!=='undefined'&&cv.Mat){
-        clearInterval(wait);cv_=cv;cvReady=true;
-        status.textContent='Computer vision ready — point at floor';
-        requestAnimationFrame(processFrame);
+function loadCV() {
+  status.textContent = 'Camera ready — loading surface detection…';
+  cvBar.style.display = 'block';
+  var t = 0;
+  var prog = setInterval(function() { t += 3; cvFill.style.width = Math.min(t, 90) + '%'; }, 300);
+  var s = document.createElement('script');
+  s.src = 'https://docs.opencv.org/4.9.0/opencv.js';
+  s.async = true;
+  s.onload = function() {
+    clearInterval(prog); cvFill.style.width = '100%';
+    setTimeout(function() { cvBar.style.display = 'none'; }, 400);
+    var wait = setInterval(function() {
+      if (typeof cv !== 'undefined' && cv.Mat) {
+        clearInterval(wait);
+        cv_ = cv; cvReady = true;
+        status.textContent = 'Point at floor — tap to place';
+        requestAnimationFrame(runVO);
       }
-    },100);
+    }, 100);
   };
-  s.onerror=function(){clearInterval(prog);cvBar.style.display='none';cvReady=true;status.textContent='CV unavailable — using gyro placement';};
+  s.onerror = function() {
+    clearInterval(prog); cvBar.style.display = 'none';
+    cvReady = true;
+    status.textContent = 'CV unavailable — gyro mode active';
+  };
   document.head.appendChild(s);
 }
 
-// Model loading
-var glLoader=new THREE.GLTFLoader();
-var DEFAULT='https://arigroup-web.vercel.app/models/astronaut.glb';
-function loadModel(url,buf){
-  status.textContent='Loading model…';
-  var done=function(gltf){
-    var obj=gltf.scene;
-    var box=new THREE.Box3().setFromObject(obj);
-    var sz=box.getSize(new THREE.Vector3()),mx=Math.max(sz.x,sz.y,sz.z);
-    if(mx>0){var k=0.4/mx;obj.scale.setScalar(k);var c=box.getCenter(new THREE.Vector3());obj.position.x-=c.x*k;obj.position.z-=c.z*k;obj.position.y-=box.min.y*k;}
-    modelTemplate=obj;status.textContent='Point at floor — tap to place';
+// ── MODEL LOADING ─────────────────────────────────────────────────────
+var glLoader = new THREE.GLTFLoader();
+var DEFAULT  = 'https://arigroup-web.vercel.app/models/astronaut.glb';
+var modelTemplate = null, placedModel = null, placed = false, camStarted = false;
+
+function loadModel(url, buf) {
+  status.textContent = 'Loading model…';
+  var done = function(gltf) {
+    var obj = gltf.scene;
+    var box = new THREE.Box3().setFromObject(obj);
+    var sz  = box.getSize(new THREE.Vector3());
+    var mx  = Math.max(sz.x, sz.y, sz.z);
+    if (mx > 0) {
+      var k = 0.4 / mx;
+      obj.scale.setScalar(k);
+      var c = box.getCenter(new THREE.Vector3());
+      obj.position.x -= c.x * k;
+      obj.position.z -= c.z * k;
+      obj.position.y -= box.min.y * k;
+    }
+    modelTemplate = obj;
+    if (!cvReady) status.textContent = 'Model ready — loading surface detection…';
+    else          status.textContent = 'Point at floor — tap to place';
   };
-  if(buf)glLoader.parse(buf,'',done,function(){status.textContent='Model load failed';});
-  else glLoader.load(url,done,null,function(){status.textContent='Model load failed';});
+  if (buf) glLoader.parse(buf, '', done, function() { status.textContent = 'Model load failed'; });
+  else     glLoader.load(url, done, null, function() { status.textContent = 'Model load failed'; });
 }
-document.getElementById('filePick').addEventListener('change',function(e){
-  var f=e.target.files[0];if(!f)return;
-  var r=new FileReader();r.onload=function(ev){loadModel(null,ev.target.result);};r.readAsArrayBuffer(f);
+
+document.getElementById('filePick').addEventListener('change', function(e) {
+  var f = e.target.files[0]; if (!f) return;
+  var r = new FileReader();
+  r.onload = function(ev) { loadModel(null, ev.target.result); };
+  r.readAsArrayBuffer(f);
 });
 
-startBtn.addEventListener('click',function(){
-  if(camStarted)return;camStarted=true;startBtn.disabled=true;startBtn.textContent='Starting…';
+// ── CAMERA START ──────────────────────────────────────────────────────
+startBtn.addEventListener('click', function() {
+  if (camStarted) return;
+  camStarted = true;
+  startBtn.disabled = true;
+  startBtn.textContent = 'Starting…';
+
   navigator.mediaDevices.getUserMedia({
-    video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false
-  }).then(function(s){cam.srcObject=s;return cam.play();}).then(function(){
-    reticleEl.style.display='block';loadLbl.style.display='inline-block';resetBtn.style.display='inline-block';startBtn.style.display='none';
-    if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function')
+    video: { facingMode: {ideal:'environment'}, width:{ideal:1280}, height:{ideal:720} },
+    audio: false
+  }).then(function(stream) {
+    cam.srcObject = stream;
+    return cam.play();
+  }).then(function() {
+    reticleEl.style.display = 'block';
+    loadLbl.style.display   = 'inline-block';
+    resetBtn.style.display  = 'inline-block';
+    dbgBtn.style.display    = 'inline-block';
+    startBtn.style.display  = 'none';
+
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
       DeviceOrientationEvent.requestPermission().catch(function(){});
-    var model=new URLSearchParams(location.search).get('model')||DEFAULT;
-    loadModel(model,null);
+    }
+
+    var model = new URLSearchParams(location.search).get('model') || DEFAULT;
+    loadModel(model, null);
     loadCV();
     showTip('Point at floor and tap to place');
-  }).catch(function(e){status.textContent='Camera error: '+e.message;startBtn.disabled=false;startBtn.textContent='Start Camera';camStarted=false;});
+  }).catch(function(err) {
+    status.textContent = 'Camera error: ' + err.message;
+    startBtn.disabled  = false;
+    startBtn.textContent = 'Start Camera';
+    camStarted = false;
+  });
 });
 
-// Touch
-cvs.style.pointerEvents='auto';
-var ts={x:0,y:0,t:0},pinchD=0,rotA=0;
-cvs.addEventListener('touchstart',function(e){
+// ── TOUCH INTERACTIONS ────────────────────────────────────────────────
+cvs.style.pointerEvents = 'auto';
+var ts = {x:0, y:0, t:0}, pinchD = 0, rotA = 0;
+
+cvs.addEventListener('touchstart', function(e) {
   e.preventDefault();
-  if(e.touches.length===1){ts={x:e.touches[0].clientX,y:e.touches[0].clientY,t:Date.now()};}
-  else if(e.touches.length===2&&placedModel){
-    var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;
-    pinchD=Math.sqrt(dx*dx+dy*dy);rotA=Math.atan2(dy,dx);
+  if (e.touches.length === 1) {
+    ts = {x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now()};
+  } else if (e.touches.length === 2 && placedModel) {
+    var dx = e.touches[0].clientX - e.touches[1].clientX;
+    var dy = e.touches[0].clientY - e.touches[1].clientY;
+    pinchD = Math.sqrt(dx*dx + dy*dy);
+    rotA   = Math.atan2(dy, dx);
   }
-},{passive:false});
-cvs.addEventListener('touchmove',function(e){
+}, {passive: false});
+
+cvs.addEventListener('touchmove', function(e) {
   e.preventDefault();
-  if(!placedModel)return;
-  if(e.touches.length===1){
-    var nx=(e.touches[0].clientX/innerWidth)*2-1,ny=-(e.touches[0].clientY/innerHeight)*2+1;
-    raycaster.setFromCamera(new THREE.Vector2(nx,ny),camera);
-    var p=new THREE.Vector3();if(raycaster.ray.intersectPlane(floorPlane,p)){placedModel.position.x=p.x;placedModel.position.z=p.z;}
-  }else if(e.touches.length===2){
-    var dx=e.touches[0].clientX-e.touches[1].clientX,dy=e.touches[0].clientY-e.touches[1].clientY;
-    var d=Math.sqrt(dx*dx+dy*dy),a=Math.atan2(dy,dx);
-    var bs=placedModel.userData.bs||1;
-    placedModel.scale.setScalar(bs*(d/pinchD));
-    placedModel.rotation.y+=a-rotA;rotA=a;
-  }
-},{passive:false});
-cvs.addEventListener('touchend',function(e){
-  e.preventDefault();
-  if(!placed&&modelTemplate&&e.changedTouches.length===1){
-    var dt=Date.now()-ts.t,dx=Math.abs(e.changedTouches[0].clientX-ts.x),dy=Math.abs(e.changedTouches[0].clientY-ts.y);
-    if(dt<300&&dx<12&&dy<12){
-      placed=true;placedModel=modelTemplate.clone();
-      placedModel.position.copy(reticle3d.position);placedModel.userData.bs=placedModel.scale.x;
-      scene.add(placedModel);reticle3d.visible=false;reticleEl.style.display='none';
-      status.textContent='Drag · Pinch to scale · Twist to rotate';showTip('Drag to move · Pinch to scale · Twist to rotate');
+  if (!placedModel) return;
+  if (e.touches.length === 1) {
+    var nx = (e.touches[0].clientX / innerWidth) * 2 - 1;
+    var ny = -(e.touches[0].clientY / innerHeight) * 2 + 1;
+    raycaster.setFromCamera(new THREE.Vector2(nx, ny), camera);
+    var p = new THREE.Vector3();
+    if (raycaster.ray.intersectPlane(floorPlane, p)) {
+      placedModel.position.x = p.x;
+      placedModel.position.z = p.z;
     }
-  }else if(placedModel&&e.touches.length===0){placedModel.userData.bs=placedModel.scale.x;pinchD=0;}
-},{passive:false});
+  } else if (e.touches.length === 2) {
+    var dx = e.touches[0].clientX - e.touches[1].clientX;
+    var dy = e.touches[0].clientY - e.touches[1].clientY;
+    var d  = Math.sqrt(dx*dx + dy*dy);
+    var a  = Math.atan2(dy, dx);
+    var bs = placedModel.userData.bs || 1;
+    placedModel.scale.setScalar(bs * (d / pinchD));
+    placedModel.rotation.y += a - rotA;
+    rotA = a;
+  }
+}, {passive: false});
 
-resetBtn.addEventListener('click',function(){
-  if(placedModel){scene.remove(placedModel);placedModel=null;}
-  placed=false;reticle3d.visible=true;reticleEl.style.display='block';
-  status.textContent='Point at floor — tap to place';surfaceConfidence=0;
+cvs.addEventListener('touchend', function(e) {
+  e.preventDefault();
+  if (!placed && modelTemplate && e.changedTouches.length === 1) {
+    var dt = Date.now() - ts.t;
+    var dx = Math.abs(e.changedTouches[0].clientX - ts.x);
+    var dy = Math.abs(e.changedTouches[0].clientY - ts.y);
+    if (dt < 300 && dx < 12 && dy < 12) {
+      placed      = true;
+      placedModel = modelTemplate.clone();
+      placedModel.position.copy(reticle3d.position);
+      placedModel.userData.bs = placedModel.scale.x;
+      scene.add(placedModel);
+      reticle3d.visible = false;
+      reticleEl.style.display = 'none';
+      status.textContent = 'Placed — drag · pinch · twist';
+      showTip('Drag to move · Pinch to scale · Twist to rotate');
+    }
+  } else if (placedModel && e.touches.length === 0) {
+    placedModel.userData.bs = placedModel.scale.x;
+    pinchD = 0;
+  }
+}, {passive: false});
+
+resetBtn.addEventListener('click', function() {
+  if (placedModel) { scene.remove(placedModel); placedModel = null; }
+  placed      = false;
+  surfaceConf = 0;
+  // Reset camera position to origin (keep orientation)
+  camPos.set(0, CAMERA_HEIGHT, 0);
+  updateCameraMatrix();
+  reticle3d.visible = true;
+  reticleEl.style.display = 'block';
+  status.textContent = 'Point at floor — tap to place';
 });
 
-function showTip(m){tip.textContent=m;tip.style.display='block';clearTimeout(tip._t);tip._t=setTimeout(function(){tip.style.display='none';},3500);}
+function showTip(m) {
+  tip.textContent = m;
+  tip.style.display = 'block';
+  clearTimeout(tip._t);
+  tip._t = setTimeout(function() { tip.style.display = 'none'; }, 3500);
+}
 
-function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);}
-resize();window.addEventListener('resize',resize);
-(function loop(){requestAnimationFrame(loop);if(camStarted)updateReticle();renderer.render(scene,camera);})();
+// ── RENDER LOOP ───────────────────────────────────────────────────────
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+resize();
+window.addEventListener('resize', resize);
+
+(function loop() {
+  requestAnimationFrame(loop);
+  if (camStarted) updateReticle();
+  renderer.render(scene, camera);
+})();
 </script>
 </body>
 </html>"""
