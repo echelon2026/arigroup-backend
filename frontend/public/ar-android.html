@@ -7,22 +7,39 @@
 <script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
-html,body{width:100%;height:100%;background:#111;font-family:system-ui,sans-serif;color:#fff}
-model-viewer{width:100vw;height:100vh;--poster-color:#111}
-#hint{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);
-  background:rgba(0,0,0,.7);padding:10px 20px;border-radius:20px;
-  font-size:13px;pointer-events:none;white-space:nowrap}
+html,body{width:100%;height:100%;background:#1a1a1a;font-family:system-ui,sans-serif;color:#fff}
+#loading{
+  position:fixed;inset:0;z-index:10;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:#1a1a1a;gap:16px;
+}
+#loading p{font-size:14px;color:#888}
+#spinner{
+  width:40px;height:40px;border:3px solid #333;
+  border-top-color:#e37400;border-radius:50%;
+  animation:spin 0.8s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+model-viewer{
+  width:100vw;height:100vh;
+  --poster-color:#1a1a1a;
+  display:block;
+}
+model-viewer::part(default-progress-bar){height:3px;background:#e37400}
 </style>
 </head>
 <body>
+<div id="loading">
+  <div id="spinner"></div>
+  <p>Loading 3D model…</p>
+</div>
 <model-viewer
   id="mv"
-  src=""
-  ar
-  ar-modes="scene-viewer webxr"
   camera-controls
   auto-rotate
   shadow-intensity="1"
+  ar
+  ar-modes="scene-viewer webxr"
   style="width:100vw;height:100vh">
   <button slot="ar-button" style="
     position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
@@ -31,12 +48,20 @@ model-viewer{width:100vw;height:100vh;--poster-color:#111}
     box-shadow:0 4px 16px rgba(0,0,0,.4)">
     View in AR
   </button>
+  <div slot="progress-bar"></div>
 </model-viewer>
-<div id="hint">Tap "View in AR" to place in your space</div>
 <script>
   var model = new URLSearchParams(location.search).get('model')
-    || '/models/astronaut.glb';
-  document.getElementById('mv').setAttribute('src', model);
+    || 'https://arigroup-web.vercel.app/models/astronaut.glb';
+  var mv = document.getElementById('mv');
+  mv.setAttribute('src', model);
+  mv.addEventListener('load', function() {
+    document.getElementById('loading').style.display = 'none';
+  });
+  mv.addEventListener('error', function() {
+    document.getElementById('loading').innerHTML =
+      '<p style="color:#f55">Failed to load model</p>';
+  });
 </script>
 </body>
 </html>
