@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"/>
+<meta name="theme-color" content="#111111"/>
+<title>ARIGroup AR</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#111;font-family:system-ui,sans-serif;touch-action:none}
+
+#camera{
+  position:fixed;inset:0;width:100%;height:100%;
+  object-fit:cover;z-index:0;
+}
+
+#three-canvas{
+  position:fixed;inset:0;width:100%;height:100%;
+  z-index:1;pointer-events:none;
+}
+
+#reticle-css{
+  position:fixed;left:50%;top:50%;
+  transform:translate(-50%,-50%);
+  width:72px;height:72px;border-radius:50%;
+  border:3px solid rgba(255,255,255,0.9);
+  box-shadow:0 0 0 1px rgba(0,0,0,0.3),
+             inset 0 0 0 1px rgba(0,0,0,0.3);
+  z-index:2;pointer-events:none;
+  display:none;transition:border-color 0.2s;
+}
+#reticle-css.detected{
+  border-color:#fff;
+  box-shadow:0 0 12px rgba(255,255,255,0.7),
+             0 0 0 1px rgba(0,0,0,0.3);
+}
+
+#ui{
+  position:fixed;top:0;left:0;right:0;
+  z-index:10;padding:14px 16px 12px;
+  background:rgba(0,0,0,0.72);
+  backdrop-filter:blur(6px);
+  display:flex;flex-direction:column;gap:8px;
+}
+
+#ui-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+
+#status{
+  font-size:13px;color:#ccc;line-height:1.4;
+  min-height:18px;
+}
+
+.btn{
+  flex-shrink:0;padding:10px 18px;border:none;border-radius:10px;
+  font:700 13px system-ui;cursor:pointer;
+  transition:opacity 0.15s;
+}
+.btn:disabled{opacity:0.4;cursor:default}
+.btn-primary{background:#e37400;color:#fff}
+.btn-secondary{background:rgba(255,255,255,0.15);color:#fff}
+.btn-danger{background:rgba(220,60,60,0.85);color:#fff}
+
+label.btn{display:inline-block}
+
+#reset-btn{display:none}
+
+#spinner{
+  display:none;width:18px;height:18px;
+  border:2px solid rgba(255,255,255,0.2);
+  border-top-color:#e37400;border-radius:50%;
+  animation:spin 0.7s linear infinite;flex-shrink:0;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+#hint{
+  position:fixed;bottom:28px;left:50%;
+  transform:translateX(-50%);
+  background:rgba(0,0,0,0.7);color:#fff;
+  padding:9px 20px;border-radius:20px;
+  font:600 13px system-ui;white-space:nowrap;
+  z-index:10;pointer-events:none;
+  display:none;
+}
+</style>
+</head>
+<body>
+
+<video id="camera" autoplay playsinline muted></video>
+<canvas id="three-canvas"></canvas>
+<div id="reticle-css"></div>
+
+<div id="ui">
+  <div id="ui-row">
+    <div id="spinner"></div>
+    <button id="start-btn" class="btn btn-primary">Start Camera</button>
+    <label class="btn btn-secondary">
+      Load GLB
+      <input id="model-file" type="file" accept=".glb,model/gltf-binary" hidden/>
+    </label>
+    <button id="reset-btn" class="btn btn-danger">Reset</button>
+  </div>
+  <div id="status">Load a GLB model or tap Start Camera to use the default.</div>
+</div>
+
+<div id="hint"></div>
+
+<!-- Three.js r147 (last version with examples/js/ UMD loaders) -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<!-- OpenCV.js 4.9.0 -->
+<script async src="https://docs.opencv.org/4.9.0/opencv.js" id="opencvjs"
+  onload="onOpenCVLoad()" onerror="onOpenCVError()"></script>
+
+<script>
+'use strict';
+
+// ─── State ────────────────────────────────────────────────────────────────────
+var cv = null;
+var cvReady = false;
+var cameraRunning = false;
+var modelLoaded = false;
+var surfaceDetected = false;
+var modelPlaced = false;
+
+// Three.js
+var renderer, threeCamera, scene;
+var reticle3d, currentModel;
+var floorY = -1.5;
+
+// Vision
+var tracker = null;
+var processingCanvas, processingCtx;
+var processingBusy = false;
+var frameLoopId = null;
+
+// Gesture
+var touches = {};
+var lastPinchDist = 0;
+var lastRotAngle = 0;
+var lastDragPos = null;
+
+// ─── DOM refs ─────────────────────────────────────────────────────────────────
+var video       = document.getElementById('camera');
+var canvas      = document.getElementById('three-canvas');
+var reticleCss  = document.getElementById('reticle-css');
+var statusEl    = document.getElementById('status');
+var startBtn    = document.getElementById('start-btn');
+var resetBtn    = document.getElementById('reset-btn');
+var hintEl      = document.getElementById('hint');
+var spinner     = document.getElementById('spinner');
+
+function setStatus(msg) { statusEl.textContent = msg; }
+function showHint(msg)  { hintEl.textContent = msg; hintEl.style.display = msg ? 'block' : 'none'; }
+function showSpinner(v) { spinner.style.display = v ? 'block' : 'none'; }
+
+// ─── Three.js init ────────────────────────────────────────────────────────────
+(function initThree() {
+  renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace || THREE.LinearSRGBColorSpace;
+
+  scene = new THREE.Scene();
+
+  threeCamera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 100);
+  threeCamera.position.set(0, 0, 0);
+
+  // Lighting
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2));
+  var sun = new THREE.DirectionalLight(0xffffff, 2);
+  sun.position.set(2, 5, 3);
+  scene.add(sun);
+
+  // 3D reticle ring (shown when surface detected)
+  reticle3d = new THREE.Mesh(
+    new THREE.RingGeometry(0.08, 0.1, 32).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+  );
+  reticle3d.matrixAutoUpdate = false;
+  reticle3d.visible = false;
+  scene.add(reticle3d);
+
+  // Render loop
+  function animate() {
+    requestAnimationFrame(animate);
+    renderer.render(scene, camera);
+  }
+  animate();
+})();
+
+window.addEventListener('resize', function() {
+  threeCamera.aspect = window.innerWidth / window.innerHeight;
+  threeCamera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ─── Device orientation → Three.js camera ────────────────────────────────────
+var euler = new THREE.Euler();
+var q     = new THREE.Quaternion();
+var screenQ = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+var worldQ  = new THREE.Quaternion(0, 0, 1, 0);
+
+window.addEventListener('deviceorientation', function(e) {
+  if (!cameraRunning) return;
+  var alpha  = THREE.MathUtils.degToRad(e.alpha  || 0);
+  var beta   = THREE.MathUtils.degToRad(e.beta   || 0);
+  var gamma  = THREE.MathUtils.degToRad(e.gamma  || 0);
+  euler.set(beta, alpha, -gamma, 'YXZ');
+  q.setFromEuler(euler);
+  q.multiply(worldQ);
+  q.multiply(screenQ);
+  threeCamera.quaternion.copy(q);
+  updateReticlePosition();
+});
+
+function updateReticlePosition() {
+  if (modelPlaced || !surfaceDetected) return;
+  var ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(0, 0), threeCamera);
+  var floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -floorY);
+  var target = new THREE.Vector3();
+  if (ray.ray.intersectPlane(floorPlane, target)) {
+    reticle3d.matrix.makeTranslation(target.x, target.y, target.z);
+    reticle3d.matrixWorldNeedsUpdate = true;
+  }
+}
+
+// ─── GLB model loading ────────────────────────────────────────────────────────
+var loader = new THREE.GLTFLoader();
+var DEFAULT_MODEL = 'https://arigroup-web.vercel.app/models/astronaut.glb';
+
+function loadModel(source, isURL) {
+  setStatus('Loading model…');
+  showSpinner(true);
+  if (currentModel) { scene.remove(currentModel); currentModel = null; }
+
+  function onLoad(gltf) {
+    showSpinner(false);
+    currentModel = gltf.scene;
+    var box = new THREE.Box3().setFromObject(currentModel);
+    var sz  = box.getSize(new THREE.Vector3());
+    var mx  = Math.max(sz.x, sz.y, sz.z);
+    if (mx > 0) currentModel.scale.setScalar(0.4 / mx);
+    var center = box.getCenter(new THREE.Vector3());
+    currentModel.position.sub(center.multiplyScalar(0.4 / mx));
+    currentModel.position.y = 0;
+    currentModel.visible = false;
+    scene.add(currentModel);
+    modelLoaded = true;
+    setStatus('Model ready. ' + (cameraRunning ? 'Point at a surface.' : 'Tap Start Camera.'));
+  }
+
+  function onError(err) {
+    showSpinner(false);
+    setStatus('Failed to load model.');
+    console.error(err);
+  }
+
+  if (isURL) {
+    loader.load(source, onLoad, undefined, onError);
+  } else {
+    loader.parse(source, '', onLoad, onError);
+  }
+}
+
+document.getElementById('model-file').addEventListener('change', function(e) {
+  var file = e.target.files[0];
+  if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function(evt) { loadModel(evt.target.result, false); };
+  reader.readAsArrayBuffer(file);
+});
+
+// ─── Camera ───────────────────────────────────────────────────────────────────
+startBtn.addEventListener('click', async function() {
+  startBtn.disabled = true;
+  setStatus('Requesting camera…');
+  try {
+    var stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    cameraRunning = true;
+    startBtn.style.display = 'none';
+
+    if (!modelLoaded) {
+      loadModel(DEFAULT_MODEL, true);
+    }
+
+    if (cvReady) {
+      startVisionLoop();
+    } else {
+      setStatus('Loading computer vision…');
+      showSpinner(true);
+    }
+  } catch(err) {
+    startBtn.disabled = false;
+    setStatus('Camera error: ' + err.message);
+  }
+});
+
+// ─── OpenCV load callback ─────────────────────────────────────────────────────
+function onOpenCVLoad() {
+  // OpenCV.js may still be initializing WASM
+  if (typeof cv === 'undefined' || !cv.Mat) {
+    // Poll until ready
+    var t = setInterval(function() {
+      if (typeof cv !== 'undefined' && cv.Mat) {
+        clearInterval(t);
+        finishCVInit();
+      }
+    }, 100);
+  } else {
+    finishCVInit();
+  }
+}
+
+function onOpenCVError() {
+  setStatus('OpenCV failed to load. Surface detection unavailable — model will still display.');
+  cvReady = false;
+  showSpinner(false);
+  // Fallback: treat surface as always detected
+  surfaceDetected = true;
+  reticleCss.style.display = 'block';
+  reticleCss.classList.add('detected');
+  if (cameraRunning && modelLoaded) setStatus('AR ready (no CV). Tap to place model.');
+}
+
+function finishCVInit() {
+  // cv is the global set by OpenCV.js
+  window.cv = window.cv || cv;
+  cvReady = true;
+  showSpinner(false);
+  tracker = new VisionTracker(window.cv);
+  processingCanvas = document.createElement('canvas');
+  processingCtx = processingCanvas.getContext('2d', { willReadFrequently: true });
+  if (cameraRunning) {
+    startVisionLoop();
+  } else {
+    setStatus('Computer vision ready. Tap Start Camera.');
+  }
+}
+
+// ─── Vision tracker ───────────────────────────────────────────────────────────
+function VisionTracker(cv) {
+  this.cv = cv;
+  this.prevGray = null;
+  this.prevPts  = null;
+  this.tracking = false;
+  this.w = 0; this.h = 0;
+}
+
+VisionTracker.prototype.init = function(w, h) {
+  var cv = this.cv;
+  if (this.prevGray) this.prevGray.delete();
+  if (this.prevPts)  this.prevPts.delete();
+  this.w = w; this.h = h;
+  this.prevGray = new cv.Mat(h, w, cv.CV_8UC1);
+  this.prevPts  = new cv.Mat();
+  this.tracking = false;
+};
+
+VisionTracker.prototype.process = function(frame) {
+  var cv = this.cv;
+  if (!this.prevGray || frame.cols !== this.w || frame.rows !== this.h) {
+    this.init(frame.cols, frame.rows);
+  }
+
+  var gray = new cv.Mat();
+  cv.cvtColor(frame, gray, cv.COLOR_RGBA2GRAY);
+
+  if (!this.tracking || this.prevPts.rows < 20) {
+    var corners = new cv.Mat();
+    cv.goodFeaturesToTrack(gray, corners, 300, 0.01, 8);
+    gray.copyTo(this.prevGray);
+    if (this.prevPts) this.prevPts.delete();
+    this.prevPts = corners;
+    this.tracking = corners.rows >= 20;
+    gray.delete();
+    return { tracked: false, confidence: 0, points: 0 };
+  }
+
+  var nextPts = new cv.Mat();
+  var status  = new cv.Mat();
+  var errors  = new cv.Mat();
+  cv.calcOpticalFlowPyrLK(
+    this.prevGray, gray,
+    this.prevPts, nextPts,
+    status, errors,
+    new cv.Size(21, 21), 3
+  );
+
+  var od = this.prevPts.data32F;
+  var nd = nextPts.data32F;
+  var sd = status.data;
+  var validOld = [], validNew = [];
+
+  for (var i = 0; i < status.rows; i++) {
+    if (!sd[i]) continue;
+    var x = nd[i*2], y = nd[i*2+1];
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) continue;
+    validOld.push([od[i*2], od[i*2+1]]);
+    validNew.push([x, y]);
+  }
+
+  var count = validNew.length;
+  var confidence = Math.min(1, count / 100);
+
+  var replacement = new cv.Mat();
+  if (count < 40) {
+    cv.goodFeaturesToTrack(gray, replacement, 300, 0.01, 8);
+  } else {
+    replacement.create(count, 1, cv.CV_32FC2);
+    for (var j = 0; j < count; j++) {
+      replacement.data32F[j*2]   = validNew[j][0];
+      replacement.data32F[j*2+1] = validNew[j][1];
+    }
+  }
+
+  gray.copyTo(this.prevGray);
+  this.prevPts.delete();
+  this.prevPts = replacement;
+  this.tracking = count >= 12;
+
+  nextPts.delete(); status.delete(); errors.delete(); gray.delete();
+
+  return {
+    tracked: this.tracking,
+    confidence: confidence,
+    points: count,
+    oldPoints: validOld,
+    newPoints: validNew
+  };
+};
+
+// ─── Planar motion estimation ─────────────────────────────────────────────────
+function estimatePlanarMotion(cv, oldPts, newPts) {
+  if (oldPts.length < 12) return { candidate: false, confidence: 0, inliers: 0 };
+
+  var src  = cv.matFromArray(oldPts.length, 1, cv.CV_32FC2, oldPts.flat());
+  var dst  = cv.matFromArray(newPts.length, 1, cv.CV_32FC2, newPts.flat());
+  var mask = new cv.Mat();
+  var H    = null;
+
+  try {
+    H = cv.findHomography(src, dst, cv.RANSAC, 3, mask);
+    if (!H || H.empty()) return { candidate: false, confidence: 0, inliers: 0 };
+
+    var inliers = 0;
+    for (var i = 0; i < mask.rows; i++) { if (mask.data[i]) inliers++; }
+    var conf = inliers / oldPts.length;
+
+    return {
+      candidate: inliers >= 12 && conf >= 0.55,
+      confidence: conf,
+      inliers: inliers
+    };
+  } catch(e) {
+    return { candidate: false, confidence: 0, inliers: 0 };
+  } finally {
+    src.delete(); dst.delete(); mask.delete();
+    if (H && !H.isDeleted()) H.delete();
+  }
+}
+
+// ─── Vision loop ──────────────────────────────────────────────────────────────
+function startVisionLoop() {
+  reticleCss.style.display = 'block';
+  setStatus('Searching for surface… point camera at a floor or table.');
+  showHint('Point at a flat surface');
+  scheduleFrame();
+}
+
+function scheduleFrame() {
+  frameLoopId = setTimeout(function() {
+    requestAnimationFrame(processFrame);
+  }, 80); // ~12 fps — enough for tracking, light on CPU
+}
+
+function processFrame() {
+  if (!cameraRunning || !cvReady || processingBusy || modelPlaced) {
+    scheduleFrame();
+    return;
+  }
+  if (!video.videoWidth || !video.videoHeight) {
+    scheduleFrame();
+    return;
+  }
+
+  processingBusy = true;
+
+  try {
+    var W = 640;
+    var H = Math.round(W * video.videoHeight / video.videoWidth);
+    if (processingCanvas.width !== W || processingCanvas.height !== H) {
+      processingCanvas.width = W;
+      processingCanvas.height = H;
+    }
+    processingCtx.drawImage(video, 0, 0, W, H);
+
+    var frame = window.cv.imread(processingCanvas);
+    try {
+      var result = tracker.process(frame);
+      if (result.tracked && result.oldPoints && result.oldPoints.length >= 12) {
+        var plane = estimatePlanarMotion(window.cv, result.oldPoints, result.newPoints);
+        if (plane.candidate) {
+          if (!surfaceDetected) {
+            surfaceDetected = true;
+            reticleCss.classList.add('detected');
+            setStatus('Surface detected — tap to place model');
+            showHint('Tap anywhere to place');
+          }
+          updateReticlePosition();
+          reticle3d.visible = modelLoaded;
+        } else {
+          if (surfaceDetected) {
+            surfaceDetected = false;
+            reticleCss.classList.remove('detected');
+            reticle3d.visible = false;
+            setStatus('Searching for surface…');
+            showHint('Point at a flat surface');
+          }
+        }
+      } else {
+        if (surfaceDetected) {
+          surfaceDetected = false;
+          reticleCss.classList.remove('detected');
+          reticle3d.visible = false;
+          setStatus('Searching for features…');
+        }
+      }
+    } finally {
+      frame.delete();
+    }
+  } catch(err) {
+    console.error('Vision error:', err);
+  } finally {
+    processingBusy = false;
+    scheduleFrame();
+  }
+}
+
+// ─── Tap to place ─────────────────────────────────────────────────────────────
+document.addEventListener('touchend', function(e) {
+  if (modelPlaced) return;
+  if (!surfaceDetected || !modelLoaded || !cameraRunning) return;
+  if (e.target.closest('#ui')) return;
+
+  e.preventDefault();
+
+  // Get reticle world position from matrix
+  var pos = new THREE.Vector3();
+  pos.setFromMatrixPosition(reticle3d.matrix);
+
+  currentModel.position.copy(pos);
+  currentModel.visible = true;
+  reticle3d.visible = false;
+  reticleCss.style.display = 'none';
+  modelPlaced = true;
+
+  setStatus('Model placed! Drag to move · Pinch to scale · Twist to rotate');
+  showHint('');
+  resetBtn.style.display = 'block';
+});
+
+// ─── Reset ────────────────────────────────────────────────────────────────────
+resetBtn.addEventListener('click', function() {
+  modelPlaced = false;
+  if (currentModel) currentModel.visible = false;
+  reticle3d.visible = false;
+  reticleCss.style.display = cameraRunning ? 'block' : 'none';
+  reticleCss.classList.remove('detected');
+  surfaceDetected = false;
+  resetBtn.style.display = 'none';
+  setStatus('Searching for surface… point at a floor or table.');
+  showHint('Point at a flat surface');
+});
+
+// ─── Gesture handling (after placement) ──────────────────────────────────────
+var activeTouches = [];
+
+canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+canvas.addEventListener('touchmove',  onTouchMove,  { passive: false });
+canvas.addEventListener('touchend',   onTouchEnd,   { passive: false });
+
+function onTouchStart(e) {
+  if (!modelPlaced || !currentModel) return;
+  e.preventDefault();
+  activeTouches = Array.from(e.touches);
+  if (activeTouches.length === 1) {
+    lastDragPos = { x: activeTouches[0].clientX, y: activeTouches[0].clientY };
+  } else if (activeTouches.length === 2) {
+    lastPinchDist = getTouchDist(activeTouches);
+    lastRotAngle  = getTouchAngle(activeTouches);
+  }
+}
+
+function onTouchMove(e) {
+  if (!modelPlaced || !currentModel) return;
+  e.preventDefault();
+  activeTouches = Array.from(e.touches);
+
+  if (activeTouches.length === 1 && lastDragPos) {
+    var dx = activeTouches[0].clientX - lastDragPos.x;
+    var dy = activeTouches[0].clientY - lastDragPos.y;
+    // Map screen pixels to world units (approximate)
+    var scale = 0.004;
+    currentModel.position.x += dx * scale;
+    currentModel.position.z += dy * scale;
+    lastDragPos = { x: activeTouches[0].clientX, y: activeTouches[0].clientY };
+
+  } else if (activeTouches.length === 2) {
+    // Pinch to scale
+    var dist = getTouchDist(activeTouches);
+    if (lastPinchDist > 0) {
+      var scaleFactor = dist / lastPinchDist;
+      var newScale = currentModel.scale.x * scaleFactor;
+      newScale = Math.max(0.05, Math.min(5, newScale));
+      currentModel.scale.setScalar(newScale);
+    }
+    lastPinchDist = dist;
+
+    // Twist to rotate
+    var angle = getTouchAngle(activeTouches);
+    var dAngle = angle - lastRotAngle;
+    currentModel.rotation.y += dAngle;
+    lastRotAngle = angle;
+  }
+}
+
+function onTouchEnd(e) {
+  activeTouches = Array.from(e.touches);
+  if (activeTouches.length < 2) { lastPinchDist = 0; lastRotAngle = 0; }
+  if (activeTouches.length < 1) { lastDragPos = null; }
+}
+
+function getTouchDist(touches) {
+  var dx = touches[0].clientX - touches[1].clientX;
+  var dy = touches[0].clientY - touches[1].clientY;
+  return Math.sqrt(dx*dx + dy*dy);
+}
+
+function getTouchAngle(touches) {
+  return Math.atan2(
+    touches[1].clientY - touches[0].clientY,
+    touches[1].clientX - touches[0].clientX
+  );
+}
+</script>
+</body>
+</html>
