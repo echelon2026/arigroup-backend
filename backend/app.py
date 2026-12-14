@@ -419,10 +419,15 @@ new THREE.GLTFLoader().load(MODEL, function(gltf) {
 startBtn.addEventListener('click', function() {
   overlay.classList.add('hidden');
 
-  navigator.xr.requestSession('immersive-ar', {
-    requiredFeatures: ['local', 'hit-test'],
-    optionalFeatures: ['dom-overlay'],
-    domOverlay: { root: document.body }
+  // End any lingering session before starting a new one
+  var startPromise = xrSession ? xrSession.end().catch(function(){}) : Promise.resolve();
+
+  startPromise.then(function() {
+    return navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local', 'hit-test'],
+      optionalFeatures: ['dom-overlay'],
+      domOverlay: { root: document.body }
+    });
   }).then(function(session) {
     xrSession = session;
     session.addEventListener('end', onSessionEnd);
@@ -449,6 +454,9 @@ startBtn.addEventListener('click', function() {
     startBtn.disabled = false;
   });
 });
+
+// End session when tab closes or reloads so it doesn't linger
+window.addEventListener('pagehide', function() { if (xrSession) xrSession.end(); });
 
 function endXR() { if (xrSession) xrSession.end(); }
 
