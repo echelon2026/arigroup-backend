@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ARIGroup AR</title>
+<script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#111;font-family:system-ui,sans-serif;color:#fff}
+model-viewer{width:100vw;height:100vh;--poster-color:#111}
+#hint{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);
+  background:rgba(0,0,0,.7);padding:10px 20px;border-radius:20px;
+  font-size:13px;pointer-events:none;white-space:nowrap}
+</style>
+</head>
+<body>
+<model-viewer
+  id="mv"
+  src=""
+  ar
+  ar-modes="scene-viewer webxr"
+  camera-controls
+  auto-rotate
+  shadow-intensity="1"
+  style="width:100vw;height:100vh">
+  <button slot="ar-button" style="
+    position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
+    background:#e37400;color:#fff;border:none;border-radius:12px;
+    padding:14px 40px;font:700 16px sans-serif;cursor:pointer;
+    box-shadow:0 4px 16px rgba(0,0,0,.4)">
+    View in AR
+  </button>
+</model-viewer>
+<div id="hint">Tap "View in AR" to place in your space</div>
+<script>
+  var model = new URLSearchParams(location.search).get('model')
+    || '/models/astronaut.glb';
+  document.getElementById('mv').setAttribute('src', model);
+</script>
+</body>
+</html>

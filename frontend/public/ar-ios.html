@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ARIGroup AR</title>
+<script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#111;font-family:system-ui,sans-serif;color:#fff}
+model-viewer{width:100vw;height:100vh;--poster-color:#111}
+#note{position:fixed;top:0;left:0;right:0;background:rgba(0,0,0,.8);
+  text-align:center;padding:12px 16px;font-size:13px;color:#aaa;display:none}
+</style>
+</head>
+<body>
+<div id="note">3D preview — AR requires a USDZ model</div>
+<model-viewer
+  id="mv"
+  src=""
+  ar
+  ar-modes="quick-look"
+  camera-controls
+  auto-rotate
+  shadow-intensity="1"
+  style="width:100vw;height:100vh">
+  <button slot="ar-button" style="
+    position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
+    background:#e37400;color:#fff;border:none;border-radius:12px;
+    padding:14px 40px;font:700 16px sans-serif;cursor:pointer;
+    box-shadow:0 4px 16px rgba(0,0,0,.4)">
+    View in AR
+  </button>
+</model-viewer>
+<script>
+  var params = new URLSearchParams(location.search);
+  var model = params.get('model') || '/models/astronaut.glb';
+  var usdz  = params.get('usdz') || '';
+  var mv = document.getElementById('mv');
+  mv.setAttribute('src', model);
+  if (usdz) {
+    mv.setAttribute('ios-src', usdz);
+  } else {
+    document.getElementById('note').style.display = 'block';
+  }
+</script>
+</body>
+</html>
