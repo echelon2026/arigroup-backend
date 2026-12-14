@@ -540,6 +540,95 @@ async def ar_viewer(request: Request):
     return HTMLResponse(content=AR_VIEWER_HTML)
 
 
+AR_ANDROID_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ARIGroup AR</title>
+<script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#111;font-family:system-ui,sans-serif;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center}
+model-viewer{width:100vw;height:100vh;--poster-color:#111}
+#hint{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.7);padding:10px 20px;border-radius:20px;font-size:13px;pointer-events:none}
+</style>
+</head>
+<body>
+<model-viewer
+  id="mv"
+  src="{model_url}"
+  ar
+  ar-modes="scene-viewer webxr"
+  camera-controls
+  auto-rotate
+  shadow-intensity="1"
+  ar-button-slot="none"
+  style="width:100vw;height:100vh">
+  <button slot="ar-button" style="
+    position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
+    background:#e37400;color:#fff;border:none;border-radius:12px;
+    padding:14px 40px;font:700 16px sans-serif;cursor:pointer;
+    box-shadow:0 4px 16px rgba(0,0,0,.4)">
+    View in AR
+  </button>
+</model-viewer>
+<div id="hint">Tap "View in AR" to place in your space</div>
+</body>
+</html>"""
+
+AR_IOS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ARIGroup AR</title>
+<script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#111;font-family:system-ui,sans-serif;color:#fff}
+model-viewer{width:100vw;height:100vh;--poster-color:#111}
+#note{position:fixed;top:0;left:0;right:0;background:rgba(0,0,0,.8);text-align:center;padding:12px 16px;font-size:13px;color:#aaa}
+</style>
+</head>
+<body>
+<div id="note">3D preview — AR Quick Look requires a USDZ model</div>
+<model-viewer
+  id="mv"
+  src="{model_url}"
+  ios-src="{usdz_url}"
+  ar
+  ar-modes="quick-look"
+  camera-controls
+  auto-rotate
+  shadow-intensity="1"
+  style="width:100vw;height:100vh">
+  <button slot="ar-button" style="
+    position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
+    background:#e37400;color:#fff;border:none;border-radius:12px;
+    padding:14px 40px;font:700 16px sans-serif;cursor:pointer;
+    box-shadow:0 4px 16px rgba(0,0,0,.4)">
+    View in AR
+  </button>
+</model-viewer>
+</body>
+</html>"""
+
+
+@app.get("/ar-android", response_class=HTMLResponse)
+async def ar_android(request: Request, model: str = "https://arigroup-web.vercel.app/models/astronaut.glb"):
+    html = AR_ANDROID_HTML.replace("{model_url}", model)
+    return HTMLResponse(content=html)
+
+
+@app.get("/ar-ios", response_class=HTMLResponse)
+async def ar_ios(request: Request,
+                 model: str = "https://arigroup-web.vercel.app/models/astronaut.glb",
+                 usdz: str = ""):
+    html = AR_IOS_HTML.replace("{model_url}", model).replace("{usdz_url}", usdz)
+    return HTMLResponse(content=html)
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
