@@ -833,14 +833,14 @@ function runVO() {
       var depth = getFloorDepth();
       dbgDepth = depth ? depth : 0;
 
-      if (depth && depth > 0.2 && depth < 12 && focal > 0) {
+      // Only translate camera BEFORE placement — once model is placed,
+      // camera position is locked and only gyro rotation changes.
+      // This keeps the model perfectly anchored while you pivot to view all sides.
+      if (!placed && depth && depth > 0.2 && depth < 12 && focal > 0) {
         var scale = depth / focal;
-        // Translational flow → world camera displacement
-        // Negative: features move right → camera moved right → positive X
         var cam_dx = -transX * scale * 0.28;
         var cam_dz = -transY * scale * 0.18;
 
-        // Express in world space using camera's horizontal directions
         var camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camQuat);
         camRight.y = 0;
         if (camRight.length() > 0.001) camRight.normalize();
@@ -851,7 +851,7 @@ function runVO() {
 
         camPos.addScaledVector(camRight, cam_dx);
         camPos.addScaledVector(camFwd,   cam_dz);
-        camPos.y = CAMERA_HEIGHT;  // lock vertical
+        camPos.y = CAMERA_HEIGHT;
         updateCameraMatrix();
       }
     }
@@ -892,7 +892,7 @@ function runVO() {
 
     // Status text
     if (placed) {
-      status.textContent = 'Tracking — drag · pinch · twist';
+      status.textContent = 'Rotate phone to view all sides';
     } else if (surfaceConf > 0.4) {
       status.textContent = 'Surface detected — tap to place';
     } else {
@@ -1073,8 +1073,8 @@ cvs.addEventListener('touchend', function(e) {
       scene.add(placedModel);
       reticle3d.visible = false;
       reticleEl.style.display = 'none';
-      status.textContent = 'Placed — drag · pinch · twist';
-      showTip('Drag to move · Pinch to scale · Twist to rotate');
+      status.textContent = 'Rotate phone to view all sides';
+      showTip('Rotate to view all sides · Pinch to scale · Twist to rotate');
     }
   } else if (placedModel && e.touches.length === 0) {
     placedModel.userData.bs = placedModel.scale.x;
