@@ -86,17 +86,14 @@ renderer.setClearColor(0x000000, 0);
 
 var scene  = new THREE.Scene();
 var camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.01, 100);
-camera.matrixAutoUpdate = false;
 var CAMERA_HEIGHT = 1.5;
 var camPos  = new THREE.Vector3(0, CAMERA_HEIGHT, 0);
 var camQuat = new THREE.Quaternion();
 function updateCameraMatrix() {
-  camera.matrix.makeRotationFromQuaternion(camQuat);
-  camera.matrix.setPosition(camPos);
-  camera.matrixWorldNeedsUpdate = true;
-  camera.updateMatrixWorld(true);
+  camera.position.copy(camPos);
+  camera.quaternion.copy(camQuat);
 }
-updateCameraMatrix();
+camera.position.set(0, CAMERA_HEIGHT, 0);
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
 var sun = new THREE.DirectionalLight(0xffffff, 2);

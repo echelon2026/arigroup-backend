@@ -626,8 +626,6 @@ renderer.setClearColor(0, 0);
 
 var scene  = new THREE.Scene();
 var camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.01, 100);
-// We own the matrix — Three.js must NOT auto-compute it from position/quaternion
-camera.matrixAutoUpdate = false;
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
 var sun = new THREE.DirectionalLight(0xffffff, 2);
@@ -648,15 +646,13 @@ var CAMERA_HEIGHT = 1.5;   // metres above floor — typical eye height
 var camPos  = new THREE.Vector3(0, CAMERA_HEIGHT, 0);
 var camQuat = new THREE.Quaternion();
 
+// Sync tracked pose to the Three.js camera so the raycaster works normally
 function updateCameraMatrix() {
-  // Build worldFromCamera = R * T
-  camera.matrix.makeRotationFromQuaternion(camQuat);
-  camera.matrix.setPosition(camPos);
-  camera.matrixWorldNeedsUpdate = true;
-  camera.updateMatrixWorld(true);
+  camera.position.copy(camPos);
+  camera.quaternion.copy(camQuat);
 }
-// Initialise to identity orientation, eye height
-updateCameraMatrix();
+// Initialise to eye height
+camera.position.set(0, CAMERA_HEIGHT, 0);
 
 // ── GYROSCOPE → CAMERA ROTATION ──────────────────────────────────────
 var euler  = new THREE.Euler(0, 0, 0, 'YXZ');
