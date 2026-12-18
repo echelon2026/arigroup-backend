@@ -663,19 +663,57 @@ var prevAlpha = 0, prevBeta = 90, prevGamma = 0;
 var currAlpha = 0, currBeta  = 90, currGamma = 0;
 var gyroReady = false;
 
-window.addEventListener('deviceorientation', function(e) {
-  if (e.alpha == null) return;
-  currAlpha = e.alpha; currBeta = e.beta; currGamma = e.gamma;
-  euler.set(
-    THREE.MathUtils.degToRad(e.beta),
-    THREE.MathUtils.degToRad(e.alpha),
-    -THREE.MathUtils.degToRad(e.gamma)
-  );
-  dQ.setFromEuler(euler);
-  camQuat.copy(dQ).multiply(sQ);
-  gyroReady = true;
-  updateCameraMatrix();
-}, true);
+var MODE = new URLSearchParams(location.search).get('mode') === 'b' ? 'B' : 'A';
+
+if (MODE === 'A') {
+  // A: Absolute orientation — alpha comes from magnetometer/compass
+  window.addEventListener('deviceorientation', function(e) {
+    if (e.alpha == null) return;
+    currAlpha = e.alpha; currBeta = e.beta; currGamma = e.gamma;
+    euler.set(THREE.MathUtils.degToRad(e.beta), THREE.MathUtils.degToRad(e.alpha), -THREE.MathUtils.degToRad(e.gamma));
+    dQ.setFromEuler(euler);
+    camQuat.copy(dQ).multiply(sQ);
+    gyroReady = true;
+    updateCameraMatrix();
+  }, true);
+} else {
+  // B: Compass used ONCE for initial alignment; gyroscope (rotationRate) integrates
+  //    all subsequent rotation — no magnetometer drift after the first frame.
+  var relQuat = new THREE.Quaternion();
+  var dQ_m    = new THREE.Quaternion();
+  var voRot   = new THREE.Quaternion(); // rotation accumulated per VO frame
+  var omegaV  = new THREE.Vector3();
+  var initB   = false, lastMotionT = null;
+  window.addEventListener('deviceorientation', function(e) {
+    if (initB || e.alpha == null) return;
+    currAlpha = e.alpha; currBeta = e.beta; currGamma = e.gamma;
+    euler.set(THREE.MathUtils.degToRad(e.beta), THREE.MathUtils.degToRad(e.alpha), -THREE.MathUtils.degToRad(e.gamma));
+    dQ.setFromEuler(euler); relQuat.copy(dQ);
+    initB = true; gyroReady = true;
+    camQuat.copy(relQuat).multiply(sQ); updateCameraMatrix();
+  }, true);
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    DeviceMotionEvent.requestPermission().catch(function(){});
+  }
+  window.addEventListener('devicemotion', function(e) {
+    if (!initB) return;
+    var now = performance.now(); var rr = e.rotationRate;
+    if (!rr || rr.alpha == null) return;
+    if (!lastMotionT) { lastMotionT = now; return; }
+    var dt = Math.min((now - lastMotionT) / 1000, 0.05); lastMotionT = now;
+    var ox = THREE.MathUtils.degToRad(rr.beta)  * dt;
+    var oy = THREE.MathUtils.degToRad(rr.gamma) * dt;
+    var oz = THREE.MathUtils.degToRad(rr.alpha) * dt;
+    var ang = Math.sqrt(ox*ox + oy*oy + oz*oz);
+    if (ang > 1e-6) {
+      omegaV.set(ox, oy, oz).multiplyScalar(1/ang);
+      dQ_m.setFromAxisAngle(omegaV, ang);
+      relQuat.multiply(dQ_m).normalize();
+      voRot.multiply(dQ_m);
+    }
+    camQuat.copy(relQuat).multiply(sQ); updateCameraMatrix();
+  }, true);
+}
 
 // ── FLOOR PLANE RAYCASTER ────────────────────────────────────────────
 var raycaster   = new THREE.Raycaster();
@@ -809,18 +847,21 @@ function runVO() {
 
     // ── ROTATION-COMPENSATED TRANSLATION ─────────────────────────────
     if (flows.length >= 10 && focal > 0) {
-      // Gyro delta since last processed frame
-      var dA = currAlpha - prevAlpha;
-      if (dA >  180) dA -= 360;
-      if (dA < -180) dA += 360;
-      var dB = currBeta  - prevBeta;
-      var dG = currGamma - prevGamma;
-
-      // Rotational flow at the image center (roll effect is 0 at center)
-      // Positive dA (yaw right) → features drift left → negative image-X flow
-      var rotFlowX = -focal * THREE.MathUtils.degToRad(dA);
-      // Positive dB (tilt down) → features drift up → negative image-Y flow
-      var rotFlowY = -focal * THREE.MathUtils.degToRad(dB);
+      // Rotation-compensated flow: subtract expected pixel shift from device rotation
+      var rotFlowX, rotFlowY;
+      if (MODE === 'B') {
+        var eV = new THREE.Euler().setFromQuaternion(voRot, 'YXZ');
+        rotFlowX = -focal * eV.y;
+        rotFlowY = -focal * eV.x;
+        voRot.identity();
+      } else {
+        var dA = currAlpha - prevAlpha;
+        if (dA >  180) dA -= 360;
+        if (dA < -180) dA += 360;
+        var dB = currBeta - prevBeta;
+        rotFlowX = -focal * THREE.MathUtils.degToRad(dA);
+        rotFlowY = -focal * THREE.MathUtils.degToRad(dB);
+      }
 
       // Median raw flow minus rotational component = translational flow
       var rawX = medianOfFlows(flows, 0);
@@ -856,8 +897,8 @@ function runVO() {
       }
     }
 
-    // Record gyro state for next frame delta
-    prevAlpha = currAlpha; prevBeta = currBeta; prevGamma = currGamma;
+    // Record gyro state for next frame delta (mode A only — B tracks via voRot)
+    if (MODE === 'A') { prevAlpha = currAlpha; prevBeta = currBeta; prevGamma = currGamma; }
 
     // ── REPLENISH FEATURES ───────────────────────────────────────────
     if (validNew.length < 60) {
